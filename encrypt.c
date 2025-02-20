@@ -67,7 +67,7 @@ typedef struct {
 } State;
 
 /*-------------------------------------------------------------------------
-  Declare print_hex() so it’s known before use.
+  Declare print_hex() so it’s known before its use.
 -------------------------------------------------------------------------*/
 static void print_hex(const char *label, const unsigned char *data, size_t length);
 
@@ -431,15 +431,24 @@ int crypto_aead_encrypt(
     ladybug_process_plaintext(&state, PERMUTATION_ROUND_NUMBER, m, mlen, c);
     print_state(&state, "State after plaintext (encryption)");
 
-    ladybug_finalize(&state, k, c + mlen, PERMUTATION_ROUND_NUMBER);
+    if (mlen == 0) {
+        /* For empty plaintext, the padded block is stored at c[0..7], so append tag at c+LADYBUG_AEAD_RATE */
+        ladybug_finalize(&state, k, c + LADYBUG_AEAD_RATE, PERMUTATION_ROUND_NUMBER);
+        *clen = LADYBUG_AEAD_RATE + CRYPTO_ABYTES;
+    } else {
+        ladybug_finalize(&state, k, c + mlen, PERMUTATION_ROUND_NUMBER);
+        *clen = mlen + CRYPTO_ABYTES;
+    }
     print_state(&state, "State after finalization (encryption)");
 
     printf("Generated Tag (encryption): ");
-    print_hex("Tag", c + mlen, CRYPTO_ABYTES);
+    if (mlen == 0)
+        print_hex("Tag", c + LADYBUG_AEAD_RATE, CRYPTO_ABYTES);
+    else
+        print_hex("Tag", c + mlen, CRYPTO_ABYTES);
 
     volatile void *cleanup = &state;
     memset((void *)cleanup, 0, sizeof(State));
-    *clen = mlen + CRYPTO_ABYTES;
     return 0;
 }
 
@@ -538,11 +547,12 @@ int main(void) {
         printf("Test Case: Empty plaintext\n");
         uint8_t plaintext[] = "";
         unsigned long long pt_len = 0;
-        /* For an empty message, encryption outputs one full block of size LADYBUG_AEAD_RATE */
-        unsigned long long ct_part_len = LADYBUG_AEAD_RATE;
-        uint8_t *ciphertext = (uint8_t *)calloc(ct_part_len, sizeof(uint8_t));
-        uint8_t *decrypted = (uint8_t *)calloc(ct_part_len, sizeof(uint8_t));
-        unsigned long long ct_len = ct_part_len;
+        /* For an empty message, we now output one full padded block (LADYBUG_AEAD_RATE)
+           and then the tag. So allocate a buffer for LADYBUG_AEAD_RATE + CRYPTO_ABYTES bytes. */
+        unsigned long long ct_buf_len = LADYBUG_AEAD_RATE + CRYPTO_ABYTES;
+        uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        unsigned long long ct_len = 0;
         unsigned long long recovered_len = 0;
 
         if (!ciphertext || !decrypted) {
@@ -558,9 +568,9 @@ int main(void) {
                                       NULL, nonce, key);
         printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
         printf("Ciphertext (padded block): ");
-        print_hex("Ciphertext", ciphertext, ct_part_len);
+        print_hex("Ciphertext", ciphertext, LADYBUG_AEAD_RATE);
         printf("Tag: ");
-        print_hex("Tag", ciphertext + pt_len, CRYPTO_ABYTES);
+        print_hex("Tag", ciphertext + (pt_len == 0 ? LADYBUG_AEAD_RATE : pt_len), CRYPTO_ABYTES);
 
         ret = crypto_aead_decrypt(decrypted, &recovered_len,
                                   NULL, ciphertext, ct_len,
