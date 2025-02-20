@@ -410,15 +410,6 @@ static void ladybug_finalize(State *state, const uint8_t *key, uint8_t *tag, int
 /*-------------------------------------------------------------------------
   Public API Functions
 -------------------------------------------------------------------------*/
-
-/**
- * crypto_aead_encrypt()
- *
- * Encrypts plaintext m with associated data ad using key k and nonce npub.
- * The output is written into c as: ciphertext || tag.
- * For an empty message, a full padded block is output.
- * For non-empty messages, an extra padded block is appended.
- */
 int crypto_aead_encrypt(
     unsigned char *c, unsigned long long *clen,
     const unsigned char *m, unsigned long long mlen,
@@ -459,13 +450,6 @@ int crypto_aead_encrypt(
     return 0;
 }
 
-/**
- * crypto_aead_decrypt()
- *
- * Decrypts ciphertext (which includes an appended tag) with associated data ad,
- * using key k and nonce npub. On success, the recovered plaintext is written into m.
- * After decryption, the padding from the last block is removed.
- */
 int crypto_aead_decrypt(
     unsigned char *m, unsigned long long *mlen,
     unsigned char *nsec,  /* not used */
