@@ -534,6 +534,7 @@ static void print_hex(const char *label, const unsigned char *data, size_t lengt
 /*-------------------------------------------------------------------------
   Main Test Function
 -------------------------------------------------------------------------*/
+#if 0
 int main(void) {
     printf("\n==== Running Ladybug AEAD Test ====\n");
 
@@ -549,7 +550,7 @@ int main(void) {
     uint8_t associated_data[] = "ASCON";
     unsigned long long ad_len = strlen((char *)associated_data);
 
-    /* Test Case: Empty plaintext (should produce one padded block and tag) */
+    /* Test Case 1: Empty plaintext (should produce one padded block and tag) */
     {
         printf("Test Case: Empty plaintext\n");
         uint8_t plaintext[] = "";
@@ -592,7 +593,7 @@ int main(void) {
     /* Additional Edge Cases */
     printf("\n==== Testing Additional Edge Cases ====\n");
 
-    /* Test Case 1: Message exactly one block size */
+    /* Test Case 2: Message exactly one block size */
     {
         uint8_t plaintext[LADYBUG_AEAD_RATE];
         memset(plaintext, 'A', LADYBUG_AEAD_RATE);
@@ -625,3 +626,248 @@ int main(void) {
     return 0;
 }
 
+#endif
+
+// -------------------------------------------------------------------------*/
+/*------------------------------------------------------------------------- 
+  Main Test Function 
+-------------------------------------------------------------------------*/
+int main(void) {
+    printf("\n==== Running Ladybug AEAD Test ====\n");
+
+    /* Common Test Vectors */
+    uint8_t key[CRYPTO_KEYBYTES] = {
+        0xa0, 0x9f, 0xa0, 0x35, 0x84, 0xc3, 0xdb, 0xd8,
+        0x24, 0xee, 0xff, 0x65, 0xa4, 0xe1, 0x4a, 0xfc
+    };
+    uint8_t nonce[CRYPTO_NPUBBYTES] = {
+        0x71, 0xf2, 0x49, 0xfc, 0x36, 0x18, 0x96, 0xfe,
+        0x3a, 0x28, 0x9d, 0x01, 0x67, 0x05, 0x46, 0xf6
+    };
+    uint8_t associated_data[] = "ASCON";
+    unsigned long long ad_len = strlen((char *)associated_data);
+
+    /* 
+     * Test Case: Empty plaintext 
+     * (Should produce one full padded block and then the tag)
+     */
+    {
+        printf("Test Case: Empty plaintext\n");
+        uint8_t plaintext[] = "";
+        unsigned long long pt_len = 0;
+        unsigned long long ct_buf_len = LADYBUG_AEAD_RATE + CRYPTO_ABYTES;
+        uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        unsigned long long ct_len = 0, recovered_len = 0;
+        if (!ciphertext || !decrypted) {
+            fprintf(stderr, "Memory allocation failed\n");
+            free(ciphertext);
+            free(decrypted);
+            return -1;
+        }
+        int ret = crypto_aead_encrypt(ciphertext, &ct_len,
+                                      plaintext, pt_len,
+                                      associated_data, ad_len,
+                                      NULL, nonce, key);
+        printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
+        printf("Ciphertext (padded block): ");
+        print_hex("Ciphertext", ciphertext, LADYBUG_AEAD_RATE);
+        printf("Tag: ");
+        print_hex("Tag", ciphertext + LADYBUG_AEAD_RATE, CRYPTO_ABYTES);
+        ret = crypto_aead_decrypt(decrypted, &recovered_len,
+                                  NULL, ciphertext, ct_len,
+                                  associated_data, ad_len,
+                                  nonce, key);
+        printf("Decryption %s\n", ret == 0 ? "succeeded" : "failed");
+        printf("Recovered plaintext length: %llu\n", recovered_len);
+        printf("Decrypted Text (should be empty): ");
+        print_hex("Decrypted", decrypted, recovered_len);
+        free(ciphertext);
+        free(decrypted);
+    }
+
+    /* Additional Edge Cases */
+    printf("\n==== Testing Additional Edge Cases ====\n");
+
+    /* Test Case 2: Empty associated data */
+    {
+        printf("\nTest Case 2: Empty associated data\n");
+        uint8_t plaintext[] = "Test message";
+        uint8_t ad[] = "";
+        size_t pt_len = strlen((char *)plaintext);
+        size_t ad_len_empty = 0;
+        /* Compute padded ciphertext length (always one extra padded block) */
+        size_t full_blocks = pt_len / LADYBUG_AEAD_RATE;
+        size_t ct_plaintext_len = (full_blocks + 1) * LADYBUG_AEAD_RATE;
+        size_t ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        unsigned long long ct_len = 0;
+        int ret = crypto_aead_encrypt(ciphertext, &ct_len,
+                                      plaintext, pt_len,
+                                      ad, ad_len_empty,
+                                      NULL, nonce, key);
+        printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
+        ret = crypto_aead_decrypt(decrypted, &ct_len,
+                                  NULL, ciphertext, ct_len,
+                                  ad, ad_len_empty,
+                                  nonce, key);
+        printf("Decryption %s\n", ret == 0 ? "succeeded" : "failed");
+        free(ciphertext);
+        free(decrypted);
+    }
+
+    /* Test Case 3: Message exactly one block size */
+    {
+        printf("\nTest Case 3: Message exactly one block size\n");
+        uint8_t plaintext[LADYBUG_AEAD_RATE];
+        memset(plaintext, 'A', LADYBUG_AEAD_RATE);
+        uint8_t ad[] = "ASCON";
+        size_t pt_len = LADYBUG_AEAD_RATE;
+        size_t ad_len_local = strlen((char *)ad);
+        /* For a message exactly one block, output two blocks (message + padded block) and then tag */
+        unsigned long long ct_plaintext_len = (1 + 1) * LADYBUG_AEAD_RATE;
+        unsigned long long ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        unsigned long long ct_len = 0, recovered_len = 0;
+        int ret = crypto_aead_encrypt(ciphertext, &ct_len,
+                                      plaintext, pt_len,
+                                      ad, ad_len_local,
+                                      NULL, nonce, key);
+        printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
+        ret = crypto_aead_decrypt(decrypted, &recovered_len,
+                                  NULL, ciphertext, ct_len,
+                                  ad, ad_len_local,
+                                  nonce, key);
+        printf("Decryption %s\n", ret == 0 ? "succeeded" : "failed");
+        if (memcmp(plaintext, decrypted, LADYBUG_AEAD_RATE) == 0)
+            printf("Verification succeeded!\n");
+        else
+            printf("Verification failed!\n");
+        free(ciphertext);
+        free(decrypted);
+    }
+
+    /* Test Case 4: Message size one byte less than block size */
+    {
+        printf("\nTest Case 4: Message size one byte less than block size\n");
+        uint8_t plaintext[LADYBUG_AEAD_RATE - 1];
+        memset(plaintext, 'B', LADYBUG_AEAD_RATE - 1);
+        uint8_t ad[] = "ASCON";
+        size_t pt_len = LADYBUG_AEAD_RATE - 1;
+        size_t ad_len_local = strlen((char *)ad);
+        /* For a short message, encryption outputs one full block */
+        unsigned long long ct_plaintext_len = LADYBUG_AEAD_RATE;
+        unsigned long long ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        unsigned long long ct_len = 0, recovered_len = 0;
+        int ret = crypto_aead_encrypt(ciphertext, &ct_len,
+                                      plaintext, pt_len,
+                                      ad, ad_len_local,
+                                      NULL, nonce, key);
+        printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
+        ret = crypto_aead_decrypt(decrypted, &recovered_len,
+                                  NULL, ciphertext, ct_len,
+                                  ad, ad_len_local,
+                                  nonce, key);
+        printf("Decryption %s\n", ret == 0 ? "succeeded" : "failed");
+        printf("Verification %s\n", (memcmp(plaintext, decrypted, pt_len) == 0) ? "succeeded" : "failed");
+        free(ciphertext);
+        free(decrypted);
+    }
+
+    /* Test Case 5: Message size one byte more than block size */
+    {
+        printf("\nTest Case 5: Message size one byte more than block size\n");
+        uint8_t plaintext[LADYBUG_AEAD_RATE + 1];
+        memset(plaintext, 'C', LADYBUG_AEAD_RATE + 1);
+        uint8_t ad[] = "ASCON";
+        size_t pt_len = LADYBUG_AEAD_RATE + 1;
+        size_t ad_len_local = strlen((char *)ad);
+        unsigned long long full_blocks = pt_len / LADYBUG_AEAD_RATE;
+        unsigned long long ct_plaintext_len = (full_blocks + 1) * LADYBUG_AEAD_RATE;
+        unsigned long long ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        unsigned long long ct_len = 0, recovered_len = 0;
+        int ret = crypto_aead_encrypt(ciphertext, &ct_len,
+                                      plaintext, pt_len,
+                                      ad, ad_len_local,
+                                      NULL, nonce, key);
+        printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
+        ret = crypto_aead_decrypt(decrypted, &recovered_len,
+                                  NULL, ciphertext, ct_len,
+                                  ad, ad_len_local,
+                                  nonce, key);
+        printf("Decryption %s\n", ret == 0 ? "succeeded" : "failed");
+        printf("Verification %s\n", (memcmp(plaintext, decrypted, pt_len) == 0) ? "succeeded" : "failed");
+        free(ciphertext);
+        free(decrypted);
+    }
+
+    /* Test Case 6: Tag tampering */
+    {
+        printf("\nTest Case 6: Tag tampering\n");
+        uint8_t plaintext[] = "Test message";
+        uint8_t ad[] = "ASCON";
+        size_t pt_len = strlen((char *)plaintext);
+        size_t ad_len_local = strlen((char *)ad);
+        unsigned long long full_blocks = pt_len / LADYBUG_AEAD_RATE;
+        unsigned long long ct_plaintext_len = (full_blocks + 1) * LADYBUG_AEAD_RATE;
+        unsigned long long ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        unsigned long long ct_len = 0, recovered_len = 0;
+        int ret = crypto_aead_encrypt(ciphertext, &ct_len,
+                                      plaintext, pt_len,
+                                      ad, ad_len_local,
+                                      NULL, nonce, key);
+        printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
+        /* Tamper with tag: flip a bit in the tag portion */
+        ciphertext[ct_plaintext_len] ^= 0x01;
+        ret = crypto_aead_decrypt(decrypted, &recovered_len,
+                                  NULL, ciphertext, ct_len,
+                                  ad, ad_len_local,
+                                  nonce, key);
+        printf("Decryption %s (should fail)\n", ret == 0 ? "succeeded" : "failed");
+        free(ciphertext);
+        free(decrypted);
+    }
+
+    /* Test Case 7: Large message (multiple blocks) */
+    {
+        printf("\nTest Case 7: Large message (multiple blocks)\n");
+        size_t pt_len = LADYBUG_AEAD_RATE * 4;  // 4 blocks
+        uint8_t *plaintext = (uint8_t *)malloc(pt_len);
+        for (size_t i = 0; i < pt_len; i++) {
+            plaintext[i] = i & 0xFF;  // Fill with pattern
+        }
+        uint8_t ad[] = "ASCON";
+        size_t ad_len_local = strlen((char *)ad);
+        unsigned long long full_blocks = pt_len / LADYBUG_AEAD_RATE;
+        unsigned long long ct_plaintext_len = (full_blocks + 1) * LADYBUG_AEAD_RATE;
+        unsigned long long ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
+        unsigned long long ct_len = 0, recovered_len = 0;
+        int ret = crypto_aead_encrypt(ciphertext, &ct_len,
+                                      plaintext, pt_len,
+                                      ad, ad_len_local,
+                                      NULL, nonce, key);
+        printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
+        ret = crypto_aead_decrypt(decrypted, &recovered_len,
+                                  NULL, ciphertext, ct_len,
+                                  ad, ad_len_local,
+                                  nonce, key);
+        printf("Decryption %s\n", ret == 0 ? "succeeded" : "failed");
+        printf("Verification %s\n", (memcmp(plaintext, decrypted, pt_len) == 0) ? "succeeded" : "failed");
+        free(plaintext);
+        free(ciphertext);
+        free(decrypted);
+    }
+
+    printf("\nEdge Case Testing Complete\n");
+    return 0;
+}
