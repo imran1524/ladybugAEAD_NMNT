@@ -1,20 +1,12 @@
-# Compiler and flags
-CC = gcc
-CFLAGS = -O2 -Wall
+CC = $(CC_m)
+CFLAGS = $(CFLAGS_m) -I.
+BITS = 64
 
-# Target executable name
-TARGET = ladybug_aead
+all: encrypt.o
+	$(CC) -o encrypt encrypt.o
 
-# Source files
-SRCS = encrypt.c
-
-all: $(TARGET)
-
-$(TARGET): $(SRCS) crypto_aead.h api.h;
-	$(CC) $(CFLAGS) -o $(TARGET) $(SRCS)
-
-run: $(TARGET)
-	./$(TARGET)
+encrypt.o: encrypt.c api.h crypto_aead.h
+	$(CC) $(CFLAGS) -c encrypt.c
 
 clean:
-	rm -f $(TARGET)
+	-rm -f encrypt.o encrypt
