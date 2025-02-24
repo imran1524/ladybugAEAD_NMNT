@@ -42,7 +42,7 @@ static const uint8_t NMNT[8][8] = {
 };
 
 /* Round Constants */
-uint64_t ROUND_CONSTANTS[16] = {
+static const uint64_t ROUND_CONSTANTS[16] = {
     0x9E3779B97F4A7C15ULL,
     0x243F6A8885A308D3ULL,
     0xB7E151628AED2A6AULL,
@@ -309,26 +309,21 @@ static void ladybug_process_associated_data(State *state, const uint8_t *ad, siz
     apply_domain_separation(state, PERMUTATION_ROUND_NUMBER, DOMAIN_AD);
 }
 
-/* For plaintext processing, if pt_len is zero, output one full padded block.
-   Otherwise, always process an extra block for padding (even if remaining==0). */
+/* 
+   For plaintext processing, if pt_len is zero or if it is an exact multiple
+   of the rate, output one extra padded block. Otherwise, pad the last partial block.
+*/
 static void ladybug_process_plaintext(State *state, int rounds,
                                       const uint8_t *plaintext, size_t pt_len,
                                       uint8_t *ciphertext) {
     size_t rate = LADYBUG_AEAD_RATE;
     unsigned long long out_offset = 0;
-    if (pt_len == 0) {
-        uint8_t padded_block[LADYBUG_AEAD_RATE] = {0};
-        padded_block[0] = 0x80;
-        uint64_t block = load_bytes(padded_block, rate);
-        state->x[0] ^= block;
-        store_bytes(state->x[0], ciphertext, rate);
-        out_offset += rate;
-        ladybug_permutation(state, rounds);
-        apply_domain_separation(state, rounds, DOMAIN_MSG);
-        return;
-    }
+
+    // Handle full blocks
     size_t full_blocks = pt_len / rate;
     size_t remaining = pt_len % rate;
+
+    // Process full blocks without padding
     for (size_t i = 0; i < full_blocks * rate; i += rate) {
         uint64_t block = load_bytes(plaintext + i, rate);
         state->x[0] ^= block;
@@ -336,13 +331,32 @@ static void ladybug_process_plaintext(State *state, int rounds,
         out_offset += rate;
         ladybug_permutation(state, rounds);
     }
-    {   /* Always process one extra (padded) block */
+
+    if (remaining > 0) {
+        // Create a padded block for the last partial block.
         uint8_t last_block[LADYBUG_AEAD_RATE] = {0};
-        if (remaining > 0) {
-            memcpy(last_block, plaintext + full_blocks * rate, remaining);
-        }
+        memcpy(last_block, plaintext + full_blocks * rate, remaining);
         last_block[remaining] = 0x80;
         uint64_t block = load_bytes(last_block, rate);
+        state->x[0] ^= block;
+        store_bytes(state->x[0], ciphertext + out_offset, rate);
+        out_offset += rate;
+        ladybug_permutation(state, rounds);
+    } else if (pt_len != 0) {
+        // For messages that are an exact multiple of the rate,
+        // output one extra padded block.
+        uint8_t padded_block[LADYBUG_AEAD_RATE] = {0};
+        padded_block[0] = 0x80;
+        uint64_t block = load_bytes(padded_block, rate);
+        state->x[0] ^= block;
+        store_bytes(state->x[0], ciphertext + out_offset, rate);
+        out_offset += rate;
+        ladybug_permutation(state, rounds);
+    } else if (pt_len == 0) {
+        // For empty plaintext, output one full padded block.
+        uint8_t padded_block[LADYBUG_AEAD_RATE] = {0};
+        padded_block[0] = 0x80;
+        uint64_t block = load_bytes(padded_block, rate);
         state->x[0] ^= block;
         store_bytes(state->x[0], ciphertext + out_offset, rate);
         out_offset += rate;
@@ -357,12 +371,19 @@ static void ladybug_process_ciphertext(State *state, int rounds,
                                        uint8_t *plaintext) {
     size_t rate = LADYBUG_AEAD_RATE;
     unsigned long long out_offset = 0;
+
+    // Handle empty message case
     if (ct_len == 0) {
+        state->x[0] ^= 0x80ULL << 56; // Add padding at MSB
+        ladybug_permutation(state, rounds); 
         apply_domain_separation(state, rounds, DOMAIN_MSG);
         return;
     }
+
+    // Process full blocks 
     size_t full_blocks = ct_len / rate;
     size_t remaining = ct_len % rate;
+
     for (size_t i = 0; i < full_blocks * rate; i += rate) {
         uint64_t ct_block = load_bytes(ciphertext + i, rate);
         uint64_t pt_block = state->x[0] ^ ct_block;
@@ -371,12 +392,19 @@ static void ladybug_process_ciphertext(State *state, int rounds,
         state->x[0] = ct_block;
         ladybug_permutation(state, rounds);
     }
+
+    // Handle the last block with padding if needed
     if (remaining > 0) {
         uint64_t ct_block = load_bytes(ciphertext + full_blocks * rate, remaining);
         uint64_t pt_block = state->x[0] ^ ct_block;
         store_bytes(pt_block, plaintext + out_offset, remaining);
         out_offset += remaining;
-        state->x[0] = ct_block;
+
+        // Reconstruction of the last block
+        uint8_t last_block[LADYBUG_AEAD_RATE] = {0};
+        memcpy(last_block, ciphertext + full_blocks * rate, remaining); 
+        last_block[remaining] = 0x80; // Add padding
+        state->x[0] = load_bytes(last_block, rate);
         ladybug_permutation(state, rounds);
     }
     apply_domain_separation(state, rounds, DOMAIN_MSG);
@@ -432,9 +460,8 @@ int crypto_aead_encrypt(
 
     /* Process plaintext and always output one extra (padded) block */
     ladybug_process_plaintext(&state, PERMUTATION_ROUND_NUMBER, m, mlen, c);
-    /* Compute total plaintext portion length:
-         - if mlen==0, then 1 block (LADYBUG_AEAD_RATE);
-         - else, (full_blocks + 1)*LADYBUG_AEAD_RATE */
+    /* Compute the total ciphertext portion length as:
+         (number of full blocks + 1) * LADYBUG_AEAD_RATE */
     unsigned long long full_blocks = (mlen == 0) ? 0 : (mlen / LADYBUG_AEAD_RATE);
     unsigned long long ct_plaintext_len = (full_blocks + 1) * LADYBUG_AEAD_RATE;
 
@@ -444,6 +471,7 @@ int crypto_aead_encrypt(
     printf("Generated Tag (encryption): ");
     print_hex("Tag", c + ct_plaintext_len, CRYPTO_ABYTES);
 
+    /* Set total ciphertext length = (ciphertext portion length) + tag length */
     *clen = ct_plaintext_len + CRYPTO_ABYTES;
     volatile void *cleanup = &state;
     memset((void *)cleanup, 0, sizeof(State));
