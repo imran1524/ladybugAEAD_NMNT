@@ -1,27 +1,28 @@
-#include "crypto_aead.h"
-#include "api.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
 
+/* Crypto API definitions */
+#define CRYPTO_KEYBYTES    16
+#define CRYPTO_NSECBYTES   0
+#define CRYPTO_NPUBBYTES   16
+#define CRYPTO_ABYTES      16
+#define CRYPTO_NOOVERLAP   1
+
 /*-------------------------------------------------------------------------
   Internal Constants and Definitions
 -------------------------------------------------------------------------*/
-#define BLOCK_SIZE 8
-#define MERSENNE_EXPONENT 7
-#define Mp ((1 << MERSENNE_EXPONENT) - 1)
-#define LADYBUG_AEAD_RATE 8
-#define BLOCK_NUMBER 5
-#define PERMUTATION_ROUND_NUMBER 8
-#define LADYBUG_128_IV (((uint64_t)(CRYPTO_KEYBYTES * 8) << 56) | \
-                        ((uint64_t)(LADYBUG_AEAD_RATE * 8) << 48) | \
-                        ((uint64_t)7 << 40) | \
-                        ((uint64_t)8 << 32))
+#define BLOCK_SIZE                8
+#define MERSENNE_EXPONENT         7
+#define Mp                        ((1 << MERSENNE_EXPONENT) - 1)
+#define LADYBUG_AEAD_RATE         8
+#define BLOCK_NUMBER              5
+#define PERMUTATION_ROUND_NUMBER  8
 
-/* Global variable to control printing (set to 1 to enable debug output) */
-static int print_enabled = 0; // Set to 1 for debugging
+/* Global variable to control debug printing (set to 1 for verbose output) */
+static int print_enabled = 0;
 
 /* Domain separation constants */
 #define DOMAIN_INIT  0x01
@@ -67,48 +68,46 @@ typedef struct {
 } State;
 
 /*-------------------------------------------------------------------------
-  Declare print_hex() so it’s known before its use.
+  Function Prototypes
 -------------------------------------------------------------------------*/
 static void print_hex(const char *label, const unsigned char *data, size_t length);
+static uint64_t load_bytes(const uint8_t *data, size_t length);
+static void store_bytes(uint64_t value, uint8_t *output, size_t length);
+static void print_state(const State *state, const char *description);
+static void apply_bitsliced_sbox(const uint8_t* input_bits, uint8_t* output_bits);
+static void linear_transform(State* state, const uint8_t transform_matrix[8][8]);
+static void ladybug_permutation_core(State* state, int round_number);
+static void ladybug_permutation(State* state, int rounds);
+static void apply_domain_separation(State* state, int rounds, uint8_t domain);
+/* The 'rounds' parameter in initialization is unused */
+static void ladybug_initialize(State* state, const uint8_t* key, const uint8_t* nonce, int rounds __attribute__((unused)));
+static void ladybug_process_associated_data(State *state, const uint8_t *ad, size_t ad_len);
+/* Plaintext processing: output exactly mlen ciphertext bytes */
+static void ladybug_process_plaintext(State *state, int rounds,
+                                      const uint8_t *plaintext, size_t pt_len,
+                                      uint8_t *ciphertext, size_t *ciphertext_len);
+/* Ciphertext processing: recover exactly mlen plaintext bytes */
+static void ladybug_process_ciphertext(State *state, int rounds,
+                                       const uint8_t *ciphertext, size_t ct_len,
+                                       uint8_t *plaintext, size_t *plaintext_len);
+static void ladybug_finalize(State *state, const uint8_t *key, uint8_t *tag, int rounds);
 
 /*-------------------------------------------------------------------------
-  remove_padding()
+  remove_padding_block:
+  Given a full block padded using ISO/IEC 7816-4 (0x80 marker then zeros),
+  scan for the marker and return its index (the original plaintext length in that block).
+  If no marker is found, return the block size.
 -------------------------------------------------------------------------*/
-size_t remove_padding(const uint8_t *data, size_t length, size_t rate, uint8_t *output) {
-    if (!data || length == 0 || !output || rate == 0) {
-        fprintf(stderr, "Invalid input to remove_padding\n");
-        return 0;
+static size_t remove_padding_block(const uint8_t *data, size_t rate) {
+    for (size_t i = 0; i < rate; i++) {
+        if (data[i] == 0x80)
+            return i;
     }
-    if (length < rate) {
-        fprintf(stderr, "Data shorter than block size\n");
-        return 0;
-    }
-    size_t last_block_start = length - rate;
-    const uint8_t *last_block = data + last_block_start;
-    ssize_t padding_index = -1;
-    for (ssize_t i = rate - 1; i >= 0; i--) {
-        if (last_block[i] == 0x80) {
-            padding_index = i;
-            break;
-        }
-    }
-    if (padding_index == -1) {
-        fprintf(stderr, "No valid padding marker (0x80) found\n");
-        return 0;
-    }
-    for (size_t i = padding_index + 1; i < rate; i++) {
-        if (last_block[i] != 0x00) {
-            fprintf(stderr, "Invalid padding: non-zero byte after 0x80\n");
-            return 0;
-        }
-    }
-    size_t unpadded_length = last_block_start + padding_index;
-    memcpy(output, data, unpadded_length);
-    return unpadded_length;
+    return rate;
 }
 
 /*-------------------------------------------------------------------------
-  Helper Functions (static)
+  Helper Functions
 -------------------------------------------------------------------------*/
 static uint64_t load_bytes(const uint8_t *data, size_t length) {
     uint64_t value = 0;
@@ -137,7 +136,7 @@ static void print_state(const State *state, const char *description) {
 }
 
 /*-------------------------------------------------------------------------
-  Bitsliced S-box (updated to produce correct LUT)
+  Bitsliced S-box (computed from input bits)
 -------------------------------------------------------------------------*/
 static void apply_bitsliced_sbox(const uint8_t* input_bits, uint8_t* output_bits) {
     uint8_t x[5], nx[5];
@@ -266,9 +265,10 @@ static void apply_domain_separation(State* state, int rounds, uint8_t domain) {
 }
 
 /*-------------------------------------------------------------------------
-  State Initialization and Data Processing
+  State Initialization and Associated Data Processing
+  (The 'rounds' parameter is unused.)
 -------------------------------------------------------------------------*/
-static void ladybug_initialize(State* state, const uint8_t* key, const uint8_t* nonce, int rounds) {
+static void ladybug_initialize(State* state, const uint8_t* key, const uint8_t* nonce, int rounds __attribute__((unused))) {
     if (!state || !key || !nonce)
         return;
     memset(state->x, 0, sizeof(uint64_t) * BLOCK_NUMBER);
@@ -280,8 +280,8 @@ static void ladybug_initialize(State* state, const uint8_t* key, const uint8_t* 
     state->x[2] = load_bytes(key + 8, 8);
     state->x[3] = load_bytes(nonce, 8);
     state->x[4] = load_bytes(nonce + 8, 8);
-    print_state(state, "State after initialization (encryption)");
-    apply_domain_separation(state, rounds, DOMAIN_INIT);
+    print_state(state, "State after initialization");
+    apply_domain_separation(state, PERMUTATION_ROUND_NUMBER, DOMAIN_INIT);
 }
 
 static void ladybug_process_associated_data(State *state, const uint8_t *ad, size_t ad_len) {
@@ -290,7 +290,7 @@ static void ladybug_process_associated_data(State *state, const uint8_t *ad, siz
         apply_domain_separation(state, PERMUTATION_ROUND_NUMBER, DOMAIN_AD);
         return;
     }
-    uint8_t padded_block[LADYBUG_AEAD_RATE];
+    uint8_t padded_block[rate];
     size_t i;
     for (i = 0; i + rate <= ad_len; i += rate) {
         uint64_t block = load_bytes(ad + i, rate);
@@ -309,109 +309,102 @@ static void ladybug_process_associated_data(State *state, const uint8_t *ad, siz
     apply_domain_separation(state, PERMUTATION_ROUND_NUMBER, DOMAIN_AD);
 }
 
-/* 
-   For plaintext processing, if pt_len is zero or if it is an exact multiple
-   of the rate, output one extra padded block. Otherwise, pad the last partial block.
-*/
+/*-------------------------------------------------------------------------
+  Plaintext Processing (Encryption)
+  The API requires that the output ciphertext (excluding the tag) is exactly mlen bytes.
+    - For full 8-byte blocks, output 8 ciphertext bytes.
+    - For a final partial block, pad with 0x80 then zeros, process, and output only the valid bytes.
+    - For mlen == 0, output no ciphertext bytes.
+-------------------------------------------------------------------------*/
 static void ladybug_process_plaintext(State *state, int rounds,
                                       const uint8_t *plaintext, size_t pt_len,
-                                      uint8_t *ciphertext) {
+                                      uint8_t *ciphertext, size_t *ciphertext_len) {
     size_t rate = LADYBUG_AEAD_RATE;
-    unsigned long long out_offset = 0;
-
-    // Handle full blocks
-    size_t full_blocks = pt_len / rate;
-    size_t remaining = pt_len % rate;
-
-    // Process full blocks without padding
-    for (size_t i = 0; i < full_blocks * rate; i += rate) {
-        uint64_t block = load_bytes(plaintext + i, rate);
+    size_t out_offset = 0;
+    size_t processed = 0;
+    // Process full blocks
+    while (processed + rate <= pt_len) {
+        uint64_t block = load_bytes(plaintext + processed, rate);
         state->x[0] ^= block;
         store_bytes(state->x[0], ciphertext + out_offset, rate);
         out_offset += rate;
+        processed += rate;
         ladybug_permutation(state, rounds);
     }
-
+    size_t remaining = pt_len - processed;
     if (remaining > 0) {
-        // Create a padded block for the last partial block.
-        uint8_t last_block[LADYBUG_AEAD_RATE] = {0};
-        memcpy(last_block, plaintext + full_blocks * rate, remaining);
-        last_block[remaining] = 0x80;
-        uint64_t block = load_bytes(last_block, rate);
+        uint8_t last_in[rate];
+        memset(last_in, 0, rate);
+        memcpy(last_in, plaintext + processed, remaining);
+        last_in[remaining] = 0x80;  // pad final partial block
+        uint64_t block = load_bytes(last_in, rate);
         state->x[0] ^= block;
-        store_bytes(state->x[0], ciphertext + out_offset, rate);
-        out_offset += rate;
-        ladybug_permutation(state, rounds);
-    } else if (pt_len != 0) {
-        // For messages that are an exact multiple of the rate,
-        // output one extra padded block.
-        uint8_t padded_block[LADYBUG_AEAD_RATE] = {0};
-        padded_block[0] = 0x80;
-        uint64_t block = load_bytes(padded_block, rate);
-        state->x[0] ^= block;
-        store_bytes(state->x[0], ciphertext + out_offset, rate);
-        out_offset += rate;
-        ladybug_permutation(state, rounds);
-    } else if (pt_len == 0) {
-        // For empty plaintext, output one full padded block.
-        uint8_t padded_block[LADYBUG_AEAD_RATE] = {0};
-        padded_block[0] = 0x80;
-        uint64_t block = load_bytes(padded_block, rate);
-        state->x[0] ^= block;
-        store_bytes(state->x[0], ciphertext + out_offset, rate);
-        out_offset += rate;
-        ladybug_permutation(state, rounds);
-    }
-    apply_domain_separation(state, rounds, DOMAIN_MSG);
-}
-
-/* Process ciphertext blocks; the caller supplies ct_len equal to the ciphertext portion length */
-static void ladybug_process_ciphertext(State *state, int rounds,
-                                       const uint8_t *ciphertext, size_t ct_len,
-                                       uint8_t *plaintext) {
-    size_t rate = LADYBUG_AEAD_RATE;
-    unsigned long long out_offset = 0;
-
-    // Handle empty message case
-    if (ct_len == 0) {
-        state->x[0] ^= 0x80ULL << 56; // Add padding at MSB
-        ladybug_permutation(state, rounds); 
-        apply_domain_separation(state, rounds, DOMAIN_MSG);
-        return;
-    }
-
-    // Process full blocks 
-    size_t full_blocks = ct_len / rate;
-    size_t remaining = ct_len % rate;
-
-    for (size_t i = 0; i < full_blocks * rate; i += rate) {
-        uint64_t ct_block = load_bytes(ciphertext + i, rate);
-        uint64_t pt_block = state->x[0] ^ ct_block;
-        store_bytes(pt_block, plaintext + out_offset, rate);
-        out_offset += rate;
-        state->x[0] = ct_block;
-        ladybug_permutation(state, rounds);
-    }
-
-    // Handle the last block with padding if needed
-    if (remaining > 0) {
-        uint64_t ct_block = load_bytes(ciphertext + full_blocks * rate, remaining);
-        uint64_t pt_block = state->x[0] ^ ct_block;
-        store_bytes(pt_block, plaintext + out_offset, remaining);
+        uint8_t last_out[rate];
+        store_bytes(state->x[0], last_out, rate);
+        memcpy(ciphertext + out_offset, last_out, remaining);
         out_offset += remaining;
-
-        // Reconstruction of the last block
-        uint8_t last_block[LADYBUG_AEAD_RATE] = {0};
-        memcpy(last_block, ciphertext + full_blocks * rate, remaining); 
-        last_block[remaining] = 0x80; // Add padding
-        state->x[0] = load_bytes(last_block, rate);
         ladybug_permutation(state, rounds);
     }
+    *ciphertext_len = out_offset;
     apply_domain_separation(state, rounds, DOMAIN_MSG);
 }
 
 /*-------------------------------------------------------------------------
-  Finalization to inject key and generate tag
+  Ciphertext Processing (Decryption)
+  Recovers exactly mlen plaintext bytes.
+    - Full blocks are processed normally.
+    - For a final partial block, the full ciphertext block is reconstructed
+      using the internal state so that the padded block can be recovered.
+-------------------------------------------------------------------------*/
+static void ladybug_process_ciphertext(State *state, int rounds,
+                                       const uint8_t *ciphertext, size_t ct_len,
+                                       uint8_t *plaintext, size_t *plaintext_len) {
+    size_t rate = LADYBUG_AEAD_RATE;
+    size_t out_offset = 0;
+    size_t processed = 0;
+    // Process full blocks
+    while (processed + rate <= ct_len) {
+        uint64_t ct_block = load_bytes(ciphertext + processed, rate);
+        uint64_t pt_block = state->x[0] ^ ct_block;
+        store_bytes(pt_block, plaintext + out_offset, rate);
+        out_offset += rate;
+        processed += rate;
+        state->x[0] = ct_block;
+        ladybug_permutation(state, rounds);
+    }
+    // Process final partial block (if any)
+    size_t remaining = ct_len - processed;
+    if (remaining > 0) {
+        uint8_t last_in[rate];
+        uint8_t S_bytes[rate];
+        store_bytes(state->x[0], S_bytes, rate);
+        memset(last_in, 0, rate);
+        /* Copy the truncated ciphertext bytes */
+        memcpy(last_in, ciphertext + processed, remaining);
+        /* Reconstruct the missing bytes: for index 'remaining', the encryption computed
+           T[remaining] = S_bytes[remaining] XOR 0x80, and for i > remaining, T[i] = S_bytes[i]. */
+        if (remaining < rate) {
+            last_in[remaining] = S_bytes[remaining] ^ 0x80;
+            for (size_t i = remaining + 1; i < rate; i++) {
+                last_in[i] = S_bytes[i];
+            }
+        }
+        uint64_t ct_block = load_bytes(last_in, rate);
+        uint64_t pt_block = state->x[0] ^ ct_block;
+        uint8_t full_pt[rate];
+        store_bytes(pt_block, full_pt, rate);
+        size_t unpadded = remove_padding_block(full_pt, rate);
+        memcpy(plaintext + out_offset, full_pt, unpadded);
+        out_offset += unpadded;
+        state->x[0] = ct_block;
+        ladybug_permutation(state, rounds);
+    }
+    *plaintext_len = out_offset;
+    apply_domain_separation(state, rounds, DOMAIN_MSG);
+}
+
+/*-------------------------------------------------------------------------
+  Finalization: Key Injection and Tag Generation.
 -------------------------------------------------------------------------*/
 static void ladybug_finalize(State *state, const uint8_t *key, uint8_t *tag, int rounds) {
     if (!state || !key || !tag) return;
@@ -437,6 +430,8 @@ static void ladybug_finalize(State *state, const uint8_t *key, uint8_t *tag, int
 
 /*-------------------------------------------------------------------------
   Public API Functions
+  - Encryption outputs exactly mlen ciphertext bytes followed by a 16-byte tag.
+  - Decryption recovers exactly mlen plaintext bytes.
 -------------------------------------------------------------------------*/
 int crypto_aead_encrypt(
     unsigned char *c, unsigned long long *clen,
@@ -450,7 +445,7 @@ int crypto_aead_encrypt(
     State state;
     memset(&state, 0, sizeof(State));
 
-    printf("Running Ladybug AEAD\n");
+    printf("Running Ladybug AEAD (Encryption)\n");
 
     ladybug_initialize(&state, k, npub, PERMUTATION_ROUND_NUMBER);
     print_state(&state, "State after initialization (encryption)");
@@ -458,23 +453,23 @@ int crypto_aead_encrypt(
     ladybug_process_associated_data(&state, ad, adlen);
     print_state(&state, "State after associated data (encryption)");
 
-    /* Process plaintext and always output one extra (padded) block */
-    ladybug_process_plaintext(&state, PERMUTATION_ROUND_NUMBER, m, mlen, c);
-    /* Compute the total ciphertext portion length as:
-         (number of full blocks + 1) * LADYBUG_AEAD_RATE */
-    unsigned long long full_blocks = (mlen == 0) ? 0 : (mlen / LADYBUG_AEAD_RATE);
-    unsigned long long ct_plaintext_len = (full_blocks + 1) * LADYBUG_AEAD_RATE;
+    size_t ciphertext_len = 0;
+    if (mlen > 0) {
+        ladybug_process_plaintext(&state, PERMUTATION_ROUND_NUMBER, m, mlen, c, &ciphertext_len);
+    } else {
+        /* For empty plaintext, output no ciphertext bytes */
+        ciphertext_len = 0;
+        apply_domain_separation(&state, PERMUTATION_ROUND_NUMBER, DOMAIN_MSG);
+    }
 
-    ladybug_finalize(&state, k, c + ct_plaintext_len, PERMUTATION_ROUND_NUMBER);
+    ladybug_finalize(&state, k, c + ciphertext_len, PERMUTATION_ROUND_NUMBER);
     print_state(&state, "State after finalization (encryption)");
 
     printf("Generated Tag (encryption): ");
-    print_hex("Tag", c + ct_plaintext_len, CRYPTO_ABYTES);
+    print_hex("Tag", c + ciphertext_len, CRYPTO_ABYTES);
 
-    /* Set total ciphertext length = (ciphertext portion length) + tag length */
-    *clen = ct_plaintext_len + CRYPTO_ABYTES;
-    volatile void *cleanup = &state;
-    memset((void *)cleanup, 0, sizeof(State));
+    *clen = ciphertext_len + CRYPTO_ABYTES;
+    memset(&state, 0, sizeof(State)); // clear sensitive state
     return 0;
 }
 
@@ -488,12 +483,14 @@ int crypto_aead_decrypt(
 ) {
     (void)nsec;
     if (clen < CRYPTO_ABYTES) return -1;
-    unsigned long long ctlen = clen - CRYPTO_ABYTES;
+    unsigned long long ct_len = clen - CRYPTO_ABYTES; // ciphertext portion
     uint8_t received_tag[CRYPTO_ABYTES];
-    memcpy(received_tag, c + ctlen, CRYPTO_ABYTES);
+    memcpy(received_tag, c + ct_len, CRYPTO_ABYTES);
     State state;
     memset(&state, 0, sizeof(State));
     uint8_t computed_tag[CRYPTO_ABYTES];
+
+    printf("Running Ladybug AEAD (Decryption)\n");
 
     ladybug_initialize(&state, k, npub, PERMUTATION_ROUND_NUMBER);
     print_state(&state, "State after initialization (decryption)");
@@ -501,7 +498,11 @@ int crypto_aead_decrypt(
     ladybug_process_associated_data(&state, ad, adlen);
     print_state(&state, "State after associated data (decryption)");
 
-    ladybug_process_ciphertext(&state, PERMUTATION_ROUND_NUMBER, c, ctlen, m);
+    size_t plaintext_len = 0;
+    if (ct_len > 0)
+        ladybug_process_ciphertext(&state, PERMUTATION_ROUND_NUMBER, c, ct_len, m, &plaintext_len);
+    else
+        apply_domain_separation(&state, PERMUTATION_ROUND_NUMBER, DOMAIN_MSG);
     print_state(&state, "State after ciphertext (decryption)");
 
     ladybug_finalize(&state, k, computed_tag, PERMUTATION_ROUND_NUMBER);
@@ -511,24 +512,14 @@ int crypto_aead_decrypt(
     for (size_t i = 0; i < CRYPTO_ABYTES; i++) {
         result |= computed_tag[i] ^ received_tag[i];
     }
-    volatile void *cleanup = &state;
-    memset((void *)cleanup, 0, sizeof(State));
+    memset(&state, 0, sizeof(State));
     memset(computed_tag, 0, CRYPTO_ABYTES);
     if (result != 0) {
-        memset(m, 0, ctlen);
+        memset(m, 0, plaintext_len);
         return -1;
     }
     
-    /* Remove padding from the last block */
-    if (ctlen >= LADYBUG_AEAD_RATE) {
-        uint8_t temp[BLOCK_SIZE];
-        size_t unpadded_len = remove_padding(m + ctlen - LADYBUG_AEAD_RATE,
-                                               LADYBUG_AEAD_RATE, LADYBUG_AEAD_RATE, temp);
-        *mlen = ctlen - LADYBUG_AEAD_RATE + unpadded_len;
-        memcpy(m + ctlen - LADYBUG_AEAD_RATE, temp, unpadded_len);
-    } else {
-        *mlen = ctlen;
-    }
+    *mlen = plaintext_len;
     return 0;
 }
 
@@ -543,6 +534,7 @@ static void print_hex(const char *label, const unsigned char *data, size_t lengt
     printf("\n");
 }
 
+#if 1
 /*-------------------------------------------------------------------------
   Main Test Function
 -------------------------------------------------------------------------*/
@@ -561,14 +553,12 @@ int main(void) {
     uint8_t associated_data[] = "ASCON";
     unsigned long long ad_len = strlen((char *)associated_data);
 
-    /* 
-     * Test Case: Empty plaintext 
-     * (Should produce one full padded block and then the tag)
-     */
+    /* Test Case 1: Empty plaintext */
     {
-        printf("Test Case: Empty plaintext\n");
+        printf("\nTest Case 1: Empty plaintext\n");
         uint8_t plaintext[] = "";
         unsigned long long pt_len = 0;
+        /* For empty plaintext, no ciphertext bytes are produced */
         unsigned long long ct_buf_len = LADYBUG_AEAD_RATE + CRYPTO_ABYTES;
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
@@ -584,10 +574,10 @@ int main(void) {
                                       associated_data, ad_len,
                                       NULL, nonce, key);
         printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
-        printf("Ciphertext (padded block): ");
-        print_hex("Ciphertext", ciphertext, LADYBUG_AEAD_RATE);
+        printf("Ciphertext (should be empty): ");
+        print_hex("Ciphertext", ciphertext, ct_len - CRYPTO_ABYTES);
         printf("Tag: ");
-        print_hex("Tag", ciphertext + LADYBUG_AEAD_RATE, CRYPTO_ABYTES);
+        print_hex("Tag", ciphertext + (ct_len - CRYPTO_ABYTES), CRYPTO_ABYTES);
         ret = crypto_aead_decrypt(decrypted, &recovered_len,
                                   NULL, ciphertext, ct_len,
                                   associated_data, ad_len,
@@ -600,33 +590,30 @@ int main(void) {
         free(decrypted);
     }
 
-    /* Additional Edge Cases */
-    printf("\n==== Testing Additional Edge Cases ====\n");
-
     /* Test Case 2: Empty associated data */
     {
         printf("\nTest Case 2: Empty associated data\n");
         uint8_t plaintext[] = "Test message";
-        uint8_t ad[] = "";
+        uint8_t ad_empty[] = "";
         size_t pt_len = strlen((char *)plaintext);
-        size_t ad_len_empty = 0;
-        /* Compute padded ciphertext length (always one extra padded block) */
-        size_t full_blocks = pt_len / LADYBUG_AEAD_RATE;
-        size_t ct_plaintext_len = (full_blocks + 1) * LADYBUG_AEAD_RATE;
-        size_t ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        size_t ct_buf_len = pt_len + CRYPTO_ABYTES; 
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
-        unsigned long long ct_len = 0;
+        unsigned long long ct_len = 0, recovered_len = 0;
         int ret = crypto_aead_encrypt(ciphertext, &ct_len,
                                       plaintext, pt_len,
-                                      ad, ad_len_empty,
+                                      ad_empty, 0,
                                       NULL, nonce, key);
         printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
-        ret = crypto_aead_decrypt(decrypted, &ct_len,
+        ret = crypto_aead_decrypt(decrypted, &recovered_len,
                                   NULL, ciphertext, ct_len,
-                                  ad, ad_len_empty,
+                                  ad_empty, 0,
                                   nonce, key);
         printf("Decryption %s\n", ret == 0 ? "succeeded" : "failed");
+        if (memcmp(plaintext, decrypted, pt_len) == 0)
+            printf("Verification succeeded!\n");
+        else
+            printf("Verification failed!\n");
         free(ciphertext);
         free(decrypted);
     }
@@ -638,24 +625,21 @@ int main(void) {
         memset(plaintext, 'A', LADYBUG_AEAD_RATE);
         uint8_t ad[] = "ASCON";
         size_t pt_len = LADYBUG_AEAD_RATE;
-        size_t ad_len_local = strlen((char *)ad);
-        /* For a message exactly one block, output two blocks (message + padded block) and then tag */
-        unsigned long long ct_plaintext_len = (1 + 1) * LADYBUG_AEAD_RATE;
-        unsigned long long ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        size_t ct_buf_len = pt_len + CRYPTO_ABYTES; 
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         unsigned long long ct_len = 0, recovered_len = 0;
         int ret = crypto_aead_encrypt(ciphertext, &ct_len,
                                       plaintext, pt_len,
-                                      ad, ad_len_local,
+                                      ad, strlen((char *)ad),
                                       NULL, nonce, key);
         printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
         ret = crypto_aead_decrypt(decrypted, &recovered_len,
                                   NULL, ciphertext, ct_len,
-                                  ad, ad_len_local,
+                                  ad, strlen((char *)ad),
                                   nonce, key);
         printf("Decryption %s\n", ret == 0 ? "succeeded" : "failed");
-        if (memcmp(plaintext, decrypted, LADYBUG_AEAD_RATE) == 0)
+        if (memcmp(plaintext, decrypted, pt_len) == 0)
             printf("Verification succeeded!\n");
         else
             printf("Verification failed!\n");
@@ -670,21 +654,18 @@ int main(void) {
         memset(plaintext, 'B', LADYBUG_AEAD_RATE - 1);
         uint8_t ad[] = "ASCON";
         size_t pt_len = LADYBUG_AEAD_RATE - 1;
-        size_t ad_len_local = strlen((char *)ad);
-        /* For a short message, encryption outputs one full block */
-        unsigned long long ct_plaintext_len = LADYBUG_AEAD_RATE;
-        unsigned long long ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        size_t ct_buf_len = pt_len + CRYPTO_ABYTES;
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         unsigned long long ct_len = 0, recovered_len = 0;
         int ret = crypto_aead_encrypt(ciphertext, &ct_len,
                                       plaintext, pt_len,
-                                      ad, ad_len_local,
+                                      ad, strlen((char *)ad),
                                       NULL, nonce, key);
         printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
         ret = crypto_aead_decrypt(decrypted, &recovered_len,
                                   NULL, ciphertext, ct_len,
-                                  ad, ad_len_local,
+                                  ad, strlen((char *)ad),
                                   nonce, key);
         printf("Decryption %s\n", ret == 0 ? "succeeded" : "failed");
         printf("Verification %s\n", (memcmp(plaintext, decrypted, pt_len) == 0) ? "succeeded" : "failed");
@@ -699,21 +680,18 @@ int main(void) {
         memset(plaintext, 'C', LADYBUG_AEAD_RATE + 1);
         uint8_t ad[] = "ASCON";
         size_t pt_len = LADYBUG_AEAD_RATE + 1;
-        size_t ad_len_local = strlen((char *)ad);
-        unsigned long long full_blocks = pt_len / LADYBUG_AEAD_RATE;
-        unsigned long long ct_plaintext_len = (full_blocks + 1) * LADYBUG_AEAD_RATE;
-        unsigned long long ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        size_t ct_buf_len = pt_len + CRYPTO_ABYTES;
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         unsigned long long ct_len = 0, recovered_len = 0;
         int ret = crypto_aead_encrypt(ciphertext, &ct_len,
                                       plaintext, pt_len,
-                                      ad, ad_len_local,
+                                      ad, strlen((char *)ad),
                                       NULL, nonce, key);
         printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
         ret = crypto_aead_decrypt(decrypted, &recovered_len,
                                   NULL, ciphertext, ct_len,
-                                  ad, ad_len_local,
+                                  ad, strlen((char *)ad),
                                   nonce, key);
         printf("Decryption %s\n", ret == 0 ? "succeeded" : "failed");
         printf("Verification %s\n", (memcmp(plaintext, decrypted, pt_len) == 0) ? "succeeded" : "failed");
@@ -727,23 +705,20 @@ int main(void) {
         uint8_t plaintext[] = "Test message";
         uint8_t ad[] = "ASCON";
         size_t pt_len = strlen((char *)plaintext);
-        size_t ad_len_local = strlen((char *)ad);
-        unsigned long long full_blocks = pt_len / LADYBUG_AEAD_RATE;
-        unsigned long long ct_plaintext_len = (full_blocks + 1) * LADYBUG_AEAD_RATE;
-        unsigned long long ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        size_t ct_buf_len = pt_len + CRYPTO_ABYTES;
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         unsigned long long ct_len = 0, recovered_len = 0;
         int ret = crypto_aead_encrypt(ciphertext, &ct_len,
                                       plaintext, pt_len,
-                                      ad, ad_len_local,
+                                      ad, strlen((char *)ad),
                                       NULL, nonce, key);
         printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
-        /* Tamper with tag: flip a bit in the tag portion */
-        ciphertext[ct_plaintext_len] ^= 0x01;
+        /* Tamper with tag: flip a bit in the tag */
+        ciphertext[ct_len - CRYPTO_ABYTES] ^= 0x01;
         ret = crypto_aead_decrypt(decrypted, &recovered_len,
                                   NULL, ciphertext, ct_len,
-                                  ad, ad_len_local,
+                                  ad, strlen((char *)ad),
                                   nonce, key);
         printf("Decryption %s (should fail)\n", ret == 0 ? "succeeded" : "failed");
         free(ciphertext);
@@ -753,27 +728,24 @@ int main(void) {
     /* Test Case 7: Large message (multiple blocks) */
     {
         printf("\nTest Case 7: Large message (multiple blocks)\n");
-        size_t pt_len = LADYBUG_AEAD_RATE * 4;  // 4 blocks
+        size_t pt_len = LADYBUG_AEAD_RATE * 4;  // 4 blocks = 32 bytes.
         uint8_t *plaintext = (uint8_t *)malloc(pt_len);
         for (size_t i = 0; i < pt_len; i++) {
-            plaintext[i] = i & 0xFF;  // Fill with pattern
+            plaintext[i] = i & 0xFF;
         }
         uint8_t ad[] = "ASCON";
-        size_t ad_len_local = strlen((char *)ad);
-        unsigned long long full_blocks = pt_len / LADYBUG_AEAD_RATE;
-        unsigned long long ct_plaintext_len = (full_blocks + 1) * LADYBUG_AEAD_RATE;
-        unsigned long long ct_buf_len = ct_plaintext_len + CRYPTO_ABYTES;
+        size_t ct_buf_len = pt_len + CRYPTO_ABYTES;
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         unsigned long long ct_len = 0, recovered_len = 0;
         int ret = crypto_aead_encrypt(ciphertext, &ct_len,
                                       plaintext, pt_len,
-                                      ad, ad_len_local,
+                                      ad, strlen((char *)ad),
                                       NULL, nonce, key);
         printf("Encryption %s\n", ret == 0 ? "succeeded" : "failed");
         ret = crypto_aead_decrypt(decrypted, &recovered_len,
                                   NULL, ciphertext, ct_len,
-                                  ad, ad_len_local,
+                                  ad, strlen((char *)ad),
                                   nonce, key);
         printf("Decryption %s\n", ret == 0 ? "succeeded" : "failed");
         printf("Verification %s\n", (memcmp(plaintext, decrypted, pt_len) == 0) ? "succeeded" : "failed");
@@ -785,3 +757,4 @@ int main(void) {
     printf("\nEdge Case Testing Complete\n");
     return 0;
 }
+#endif
