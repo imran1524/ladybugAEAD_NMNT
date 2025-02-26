@@ -1,26 +1,34 @@
 # Compiler and flags
 CC = gcc
-CFLAGS = -Wall -Wextra -fwrapv -gdwarf-4 -DSUPERCOP -O3 -march=native
+CFLAGS = -Wall -Wextra -fwrapv -gdwarf-4 -DSUPERCOP -O3 -march=native -fPIC
+LDFLAGS = -shared -o libladybug.so
 
-# Source file
+# Source files
 SRC = encrypt.c
+OBJ = encrypt.o decrypt.o
 
-# Targets
+# Default target
 all: encrypt decrypt shared
 
-# Build executables
-encrypt: $(SRC)
-	$(CC) $(CFLAGS) -o $@ $(SRC)
+# Compile object files
+encrypt.o: $(SRC)
+	$(CC) $(CFLAGS) -c -o $@ $(SRC) 
 
-decrypt: $(SRC)
-	$(CC) $(CFLAGS) -o $@ $(SRC)
+decrypt.o: $(SRC)
+	$(CC) $(CFLAGS) -c -o $@ $(SRC)
 
-# Build shared library with PIC
-shared: $(SRC)
-	$(CC) $(CFLAGS) -fPIC -c -o encrypt_pic.o $(SRC)
-	$(CC) -fPIC -shared -o libladybug.so encrypt_pic.o -lc
+# Build standalone executables
+encrypt: encrypt.o
+	$(CC) -o encrypt encrypt.o -lcrypto
+
+decrypt: decrypt.o
+	$(CC) -o decrypt decrypt.o -lcrypto
+
+# Build shared library
+shared: encrypt.o
+	$(CC) $(LDFLAGS) encrypt.o -lc
 
 clean:
-	rm -f encrypt decrypt libladybug.so *.o
+	rm -f encrypt.o decrypt.o encrypt decrypt libladybug.so 
 
 .PHONY: all clean

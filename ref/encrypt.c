@@ -3,17 +3,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
+#include "api.h"
 
-/* Crypto API definitions */
-#define CRYPTO_KEYBYTES    16
-#define CRYPTO_NSECBYTES   0
-#define CRYPTO_NPUBBYTES   16
-#define CRYPTO_ABYTES      16
-#define CRYPTO_NOOVERLAP   1
-
-/*-------------------------------------------------------------------------
-  Internal Constants and Definitions
--------------------------------------------------------------------------*/
+/* Internal Constants and Definitions */
 #define BLOCK_SIZE                8
 #define MERSENNE_EXPONENT         7
 #define Mp                        ((1 << MERSENNE_EXPONENT) - 1)
@@ -21,7 +13,7 @@
 #define BLOCK_NUMBER              5
 #define PERMUTATION_ROUND_NUMBER  8
 
-/* Global variable to control debug printing (set to 1 for verbose output) */
+/* Global variable to control debug printing (set to 0 for SUPERCOP testing) */
 static int print_enabled = 0;
 
 /* Domain separation constants */
@@ -79,14 +71,11 @@ static void linear_transform(State* state, const uint8_t transform_matrix[8][8])
 static void ladybug_permutation_core(State* state, int round_number);
 static void ladybug_permutation(State* state, int rounds);
 static void apply_domain_separation(State* state, int rounds, uint8_t domain);
-/* The 'rounds' parameter in initialization is unused */
 static void ladybug_initialize(State* state, const uint8_t* key, const uint8_t* nonce, int rounds __attribute__((unused)));
 static void ladybug_process_associated_data(State *state, const uint8_t *ad, size_t ad_len);
-/* Plaintext processing: output exactly mlen ciphertext bytes */
 static void ladybug_process_plaintext(State *state, int rounds,
                                       const uint8_t *plaintext, size_t pt_len,
                                       uint8_t *ciphertext, size_t *ciphertext_len);
-/* Ciphertext processing: recover exactly mlen plaintext bytes */
 static void ladybug_process_ciphertext(State *state, int rounds,
                                        const uint8_t *ciphertext, size_t ct_len,
                                        uint8_t *plaintext, size_t *plaintext_len);
@@ -99,9 +88,9 @@ static void ladybug_finalize(State *state, const uint8_t *key, uint8_t *tag, int
   If no marker is found, return the block size.
 -------------------------------------------------------------------------*/
 static size_t remove_padding_block(const uint8_t *data, size_t rate) {
-    for (size_t i = 0; i < rate; i++) {
-        if (data[i] == 0x80)
-            return i;
+    for (size_t i = rate; i > 0; i--) {
+        if (data[i - 1] == 0x80)
+            return i - 1;
     }
     return rate;
 }
@@ -266,7 +255,6 @@ static void apply_domain_separation(State* state, int rounds, uint8_t domain) {
 
 /*-------------------------------------------------------------------------
   State Initialization and Associated Data Processing
-  (The 'rounds' parameter is unused.)
 -------------------------------------------------------------------------*/
 static void ladybug_initialize(State* state, const uint8_t* key, const uint8_t* nonce, int rounds __attribute__((unused))) {
     if (!state || !key || !nonce)
@@ -311,10 +299,6 @@ static void ladybug_process_associated_data(State *state, const uint8_t *ad, siz
 
 /*-------------------------------------------------------------------------
   Plaintext Processing (Encryption)
-  The API requires that the output ciphertext (excluding the tag) is exactly mlen bytes.
-    - For full 8-byte blocks, output 8 ciphertext bytes.
-    - For a final partial block, pad with 0x80 then zeros, process, and output only the valid bytes.
-    - For mlen == 0, output no ciphertext bytes.
 -------------------------------------------------------------------------*/
 static void ladybug_process_plaintext(State *state, int rounds,
                                       const uint8_t *plaintext, size_t pt_len,
@@ -351,10 +335,6 @@ static void ladybug_process_plaintext(State *state, int rounds,
 
 /*-------------------------------------------------------------------------
   Ciphertext Processing (Decryption)
-  Recovers exactly mlen plaintext bytes.
-    - Full blocks are processed normally.
-    - For a final partial block, the full ciphertext block is reconstructed
-      using the internal state so that the padded block can be recovered.
 -------------------------------------------------------------------------*/
 static void ladybug_process_ciphertext(State *state, int rounds,
                                        const uint8_t *ciphertext, size_t ct_len,
@@ -381,8 +361,7 @@ static void ladybug_process_ciphertext(State *state, int rounds,
         memset(last_in, 0, rate);
         /* Copy the truncated ciphertext bytes */
         memcpy(last_in, ciphertext + processed, remaining);
-        /* Reconstruct the missing bytes: for index 'remaining', the encryption computed
-           T[remaining] = S_bytes[remaining] XOR 0x80, and for i > remaining, T[i] = S_bytes[i]. */
+        /* Reconstruct the missing bytes */
         if (remaining < rate) {
             last_in[remaining] = S_bytes[remaining] ^ 0x80;
             for (size_t i = remaining + 1; i < rate; i++) {
@@ -419,8 +398,12 @@ static void ladybug_finalize(State *state, const uint8_t *key, uint8_t *tag, int
     print_state(state, "State after second key injection (finalization)");
     store_bytes(state->x[3], tag, 8);
     store_bytes(state->x[4], tag + 8, 8);
-    printf("Generated Tag: ");
-    print_hex("Tag", tag, CRYPTO_ABYTES);
+    
+    if (print_enabled) {
+        printf("Generated Tag: ");
+        print_hex("Tag", tag, CRYPTO_ABYTES);
+    }
+    
     print_state(state, "State after finalization");
     volatile uint64_t *cleanup = &K0;
     *cleanup = 0;
@@ -429,9 +412,20 @@ static void ladybug_finalize(State *state, const uint8_t *key, uint8_t *tag, int
 }
 
 /*-------------------------------------------------------------------------
-  Public API Functions
-  - Encryption outputs exactly mlen ciphertext bytes followed by a 16-byte tag.
-  - Decryption recovers exactly mlen plaintext bytes.
+  Definition of print_hex()
+-------------------------------------------------------------------------*/
+static void print_hex(const char *label, const unsigned char *data, size_t length) {
+    if (!print_enabled) return;
+    
+    printf("%s:", label);
+    for (size_t i = 0; i < length; i++) {
+        printf(" %02x", data[i]);
+    }
+    printf("\n");
+}
+
+/*-------------------------------------------------------------------------
+  Original API Functions 
 -------------------------------------------------------------------------*/
 int crypto_aead_encrypt(
     unsigned char *c, unsigned long long *clen,
@@ -445,7 +439,9 @@ int crypto_aead_encrypt(
     State state;
     memset(&state, 0, sizeof(State));
 
-    printf("Running Ladybug AEAD (Encryption)\n");
+    if (print_enabled) {
+        printf("Running Ladybug AEAD (Encryption)\n");
+    }
 
     ladybug_initialize(&state, k, npub, PERMUTATION_ROUND_NUMBER);
     print_state(&state, "State after initialization (encryption)");
@@ -465,8 +461,10 @@ int crypto_aead_encrypt(
     ladybug_finalize(&state, k, c + ciphertext_len, PERMUTATION_ROUND_NUMBER);
     print_state(&state, "State after finalization (encryption)");
 
-    printf("Generated Tag (encryption): ");
-    print_hex("Tag", c + ciphertext_len, CRYPTO_ABYTES);
+    if (print_enabled) {
+        printf("Generated Tag (encryption): ");
+        print_hex("Tag", c + ciphertext_len, CRYPTO_ABYTES);
+    }
 
     *clen = ciphertext_len + CRYPTO_ABYTES;
     memset(&state, 0, sizeof(State)); // clear sensitive state
@@ -490,7 +488,9 @@ int crypto_aead_decrypt(
     memset(&state, 0, sizeof(State));
     uint8_t computed_tag[CRYPTO_ABYTES];
 
-    printf("Running Ladybug AEAD (Decryption)\n");
+    if (print_enabled) {
+        printf("Running Ladybug AEAD (Decryption)\n");
+    }
 
     ladybug_initialize(&state, k, npub, PERMUTATION_ROUND_NUMBER);
     print_state(&state, "State after initialization (decryption)");
@@ -524,17 +524,31 @@ int crypto_aead_decrypt(
 }
 
 /*-------------------------------------------------------------------------
-  Definition of print_hex()
+  SUPERCOP Wrapper Functions
 -------------------------------------------------------------------------*/
-static void print_hex(const char *label, const unsigned char *data, size_t length) {
-    printf("%s:", label);
-    for (size_t i = 0; i < length; i++) {
-        printf(" %02x", data[i]);
-    }
-    printf("\n");
+int crypto_aead_ladybugAEAD_ref_timingleaks_encrypt(
+    unsigned char *c, unsigned long long *clen,
+    const unsigned char *m, unsigned long long mlen,
+    const unsigned char *ad, unsigned long long adlen,
+    const unsigned char *nsec,
+    const unsigned char *npub,
+    const unsigned char *k
+) {
+    return crypto_aead_encrypt(c, clen, m, mlen, ad, adlen, nsec, npub, k);
 }
 
-#if 1
+int crypto_aead_ladybugAEAD_ref_timingleaks_decrypt(
+    unsigned char *m, unsigned long long *mlen,
+    unsigned char *nsec,
+    const unsigned char *c, unsigned long long clen,
+    const unsigned char *ad, unsigned long long adlen,
+    const unsigned char *npub,
+    const unsigned char *k
+) {
+    return crypto_aead_decrypt(m, mlen, nsec, c, clen, ad, adlen, npub, k);
+}
+
+#if 0
 /*-------------------------------------------------------------------------
   Main Test Function
 -------------------------------------------------------------------------*/
@@ -550,7 +564,7 @@ int main(void) {
         0x71, 0xf2, 0x49, 0xfc, 0x36, 0x18, 0x96, 0xfe,
         0x3a, 0x28, 0x9d, 0x01, 0x67, 0x05, 0x46, 0xf6
     };
-    uint8_t associated_data[] = "ASCON";
+    uint8_t associated_data[] = "Ladybug";
     unsigned long long ad_len = strlen((char *)associated_data);
 
     /* Test Case 1: Empty plaintext */
@@ -623,7 +637,7 @@ int main(void) {
         printf("\nTest Case 3: Message exactly one block size\n");
         uint8_t plaintext[LADYBUG_AEAD_RATE];
         memset(plaintext, 'A', LADYBUG_AEAD_RATE);
-        uint8_t ad[] = "ASCON";
+        uint8_t ad[] = "Ladybug";
         size_t pt_len = LADYBUG_AEAD_RATE;
         size_t ct_buf_len = pt_len + CRYPTO_ABYTES; 
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
@@ -652,7 +666,7 @@ int main(void) {
         printf("\nTest Case 4: Message size one byte less than block size\n");
         uint8_t plaintext[LADYBUG_AEAD_RATE - 1];
         memset(plaintext, 'B', LADYBUG_AEAD_RATE - 1);
-        uint8_t ad[] = "ASCON";
+        uint8_t ad[] = "Ladybug";
         size_t pt_len = LADYBUG_AEAD_RATE - 1;
         size_t ct_buf_len = pt_len + CRYPTO_ABYTES;
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
@@ -678,7 +692,7 @@ int main(void) {
         printf("\nTest Case 5: Message size one byte more than block size\n");
         uint8_t plaintext[LADYBUG_AEAD_RATE + 1];
         memset(plaintext, 'C', LADYBUG_AEAD_RATE + 1);
-        uint8_t ad[] = "ASCON";
+        uint8_t ad[] = "Ladybug";
         size_t pt_len = LADYBUG_AEAD_RATE + 1;
         size_t ct_buf_len = pt_len + CRYPTO_ABYTES;
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
@@ -703,7 +717,7 @@ int main(void) {
     {
         printf("\nTest Case 6: Tag tampering\n");
         uint8_t plaintext[] = "Test message";
-        uint8_t ad[] = "ASCON";
+        uint8_t ad[] = "Ladybug";
         size_t pt_len = strlen((char *)plaintext);
         size_t ct_buf_len = pt_len + CRYPTO_ABYTES;
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
@@ -733,7 +747,7 @@ int main(void) {
         for (size_t i = 0; i < pt_len; i++) {
             plaintext[i] = i & 0xFF;
         }
-        uint8_t ad[] = "ASCON";
+        uint8_t ad[] = "Ladybug";
         size_t ct_buf_len = pt_len + CRYPTO_ABYTES;
         uint8_t *ciphertext = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
         uint8_t *decrypted = (uint8_t *)calloc(ct_buf_len, sizeof(uint8_t));
@@ -758,3 +772,4 @@ int main(void) {
     return 0;
 }
 #endif
+
