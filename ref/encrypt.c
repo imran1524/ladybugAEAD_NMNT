@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include "api.h"
+#include "crypto_aead.h"
 
 /* Internal Constants and Definitions */
 #define BLOCK_SIZE                8
